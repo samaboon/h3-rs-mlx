@@ -1,0 +1,14 @@
+# --preset mac36 (Apple Silicon 36 GB Unified Memory, e.g. M4 Max 36 GB)
+# Uses disk-backed streaming for non-resident weights so unified memory is never duplicated between CPU and GPU.
+[memory]
+dit_gpu_blocks = -1
+te_gpu_layers = 0
+offload = "disk"
+te_offload = "disk"
+sequential = true
+token_chunk = 8192
+mlp_chunk = 4096
+reserve_gb = 12.0
+vae_tile_batch = 16
+vae_resident = true
+vae_dtype = "f16"

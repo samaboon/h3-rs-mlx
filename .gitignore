@@ -1,0 +1,7 @@
+target/
+out/
+.agents/
+/models
+ui/dist/
+/.mlx-metal
+.DS_Store

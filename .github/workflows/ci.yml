@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: "15.0"
+  MLX_RS_METAL_PATH: ${{ github.workspace }}/.mlx-metal
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  macos-mlx:
+    name: aarch64-apple-darwin (MLX)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-v2-aarch64-apple-darwin-mlx
+          cache-directories: ${{ github.workspace }}/.mlx-metal
+
+      - name: Ensure CMake & Metal Toolchain
+        run: |
+          brew list cmake >/dev/null 2>&1 || brew install cmake
+          xcrun -sdk macosx metal -v >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Ensure mlx.metallib is built when cache misses metallib
+        run: |
+          if [ ! -s "$MLX_RS_METAL_PATH/mlx.metallib" ]; then
+            cargo clean -p mlx-sys || true
+          fi
+
+      - name: Check default features compile cleanly
+        run: cargo check --locked --no-default-features
+
+      - name: Run MLX + ComfyUI parity tests
+        run: cargo test --locked --no-default-features --features mlx,serve --lib
+
+      - name: Run synthetic MLX memory benchmark
+        run: |
+          cargo build --release --locked --bin parity --no-default-features --features mlx
+          ./target/release/parity bench-mem
