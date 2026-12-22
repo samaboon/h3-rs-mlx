@@ -1,0 +1,48 @@
+name: Apple Silicon Benchmark
+description: Share `h3 bench` results from your Mac (especially M1 / M2 / M3 / 16 GB / 24 GB)
+title: "[Bench] <Chip> · <RAM> GB · <macOS version>"
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for sharing your real-world Apple Silicon numbers!
+        Run `./target/release/h3 bench` (or `h3 bench`) and paste the Markdown table below.
+        Optionally also include `h3 doctor` (remove any personal paths if desired) and any timed `h3 generate` run.
+  - type: input
+    id: chip
+    attributes:
+      label: Mac model & chip
+      placeholder: e.g. MacBook Air M2, Mac mini M4, Mac Studio M1 Ultra
+    validations:
+      required: true
+  - type: input
+    id: ram
+    attributes:
+      label: Unified memory & macOS version
+      placeholder: e.g. 16 GiB · macOS 15.3
+    validations:
+      required: true
+  - type: textarea
+    id: bench_output
+    attributes:
+      label: "`h3 bench` Markdown output"
+      placeholder: Paste the table printed by `h3 bench` here
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: generate_notes
+    attributes:
+      label: Optional real generation timing (`h3 generate`)
+      description: Include command flags, peak footprint from `/usr/bin/time -l`, swap count, and whether other heavy apps were open.
+      placeholder: e.g. `h3 generate --turbo --preset auto -p "..."` -> total 450s, 11.7 GB peak, 0 swaps
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Checklist
+      options:
+        - label: I tested on the listed Apple Silicon hardware (no VM).
+          required: true
+        - label: I removed any personal filesystem paths from pasted logs.
+          required: true

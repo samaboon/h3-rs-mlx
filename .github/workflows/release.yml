@@ -1,0 +1,150 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build (dry run: no release is published)"
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v0.0.0' }}
+  H3_REQUIRE_UI: "1"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  ui:
+    name: Web UI bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Build Web UI
+        working-directory: ui
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-dist
+          path: ui/dist
+          if-no-files-found: error
+
+  binary-macos:
+    name: aarch64-apple-darwin (MLX)
+    needs: ui
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+      MLX_RS_METAL_PATH: ${{ github.workspace }}/.mlx-metal
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui-dist
+          path: ui/dist
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-v2-aarch64-apple-darwin-mlx
+          cache-directories: ${{ github.workspace }}/.mlx-metal
+
+      - name: Ensure CMake & Metal Toolchain
+        run: |
+          brew list cmake >/dev/null 2>&1 || brew install cmake
+          xcrun -sdk macosx metal -v >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Ensure mlx.metallib is built when cache misses metallib
+        run: |
+          if [ ! -s "$MLX_RS_METAL_PATH/mlx.metallib" ]; then
+            cargo clean -p mlx-sys || true
+          fi
+
+      - name: Build release binary
+        run: cargo build --profile dist --locked --target aarch64-apple-darwin --no-default-features --features mlx,serve --bin h3
+
+      - name: Smoke test
+        run: |
+          target/aarch64-apple-darwin/dist/h3 --version
+          cargo test --profile dist --locked --target aarch64-apple-darwin --no-default-features --features mlx,serve --lib
+
+      - name: Package Apple Silicon archive
+        shell: bash
+        run: |
+          name="h3-rs-${TAG}-aarch64-apple-darwin"
+          mkdir "$name"
+          cp target/aarch64-apple-darwin/dist/h3 README.md LICENSE "$name/"
+          test -s "$MLX_RS_METAL_PATH/mlx.metallib"
+          cp "$MLX_RS_METAL_PATH/mlx.metallib" "$name/"
+          tar czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          cp "$name.tar.gz" h3-rs-aarch64-apple-darwin.tar.gz
+          shasum -a 256 h3-rs-aarch64-apple-darwin.tar.gz > h3-rs-aarch64-apple-darwin.tar.gz.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-aarch64-apple-darwin
+          path: |
+            h3-rs-*.tar.gz
+            h3-rs-*.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    needs: binary-macos
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          name: binary-aarch64-apple-darwin
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          body: |
+            Prebuilt Apple Silicon (macOS 15+, MLX) binary with embedded Web Studio (`ui/dist`) and `mlx.metallib`.
+            Requires `ffmpeg` (`brew install ffmpeg`).
+
+            ### One-Command Install
+            ```sh
+            brew install ffmpeg
+            curl -fsSL https://raw.githubusercontent.com/samaboon/h3-rs-mlx/master/install.sh | bash
+            ```
+
+            ### Quick Run
+            ```sh
+            h3 doctor
+            h3 generate --fast -p "A red fox trots through fresh snow at dawn" -o fox.mp4
+            h3 serve --lora flashgen-4step
+            ```
+
+            When unpacking manually, keep `mlx.metallib` beside `h3`. Each archive has a matching `.sha256` file.

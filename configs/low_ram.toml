@@ -1,0 +1,13 @@
+# --preset low-ram (100% lossless ultra-low-RAM streaming, ~3-4 GB target)
+[memory]
+dit_gpu_blocks = 0
+te_gpu_layers = 0
+offload = "disk"
+te_offload = "disk"
+sequential = true
+token_chunk = 2048
+mlp_chunk = 512
+reserve_gb = 2.0
+vae_tile_batch = 4
+vae_resident = false
+vae_dtype = "f16"
