@@ -10,6 +10,13 @@ Built on [apiplant/h3-rs](https://github.com/apiplant/h3-rs) (a Rust port of Com
 
 ![h3-rs-mlx Web Studio on Apple Silicon](docs/ui.png)
 
+<table>
+  <tr>
+    <td align="center"><b>--turbo (832×480, 3-step, 5.57 min, 5.21 GB peak)</b><br><img src="docs/turbo_preview.gif" width="420" alt="Animated preview from h3 generate --turbo"></td>
+    <td align="center"><b>--hq (1280×768, 8-step, h3-int4 + vae-int4)</b><br><img src="docs/hq_preview.gif" width="420" alt="Animated preview from h3 generate --hq"></td>
+  </tr>
+</table>
+
 ---
 
 ## Quick Start (Apple Silicon)
@@ -43,13 +50,13 @@ brew install samaboon/tap/h3-rs-mlx
 
 ### 2. Run in One Line
 
-**CLI (`--preset auto` picks `low-ram` on 16–24 GB Macs, `mac32` on 32 GB, and `mac36` on 36 GB+ automatically):**
+**CLI (`--preset auto` is swap-aware: selects `low-ram` `0/50` when host swap `>= 4 GiB`, otherwise `low-ram` `<30 GB`, `mac32` `30–34 GB`, `mac36` `>=34 GB`; automatically falls back to local `h3-int4` / `vae-int4` when INT8/FP16 checkpoints are absent):**
 
 ```sh
 # Fast draft 768p (4-step FlashGen LoRA + 640x384 -> 2x latent upscale, no high-res refine)
 h3 generate --fast -p "A red fox trots through fresh snow at dawn, crunching footsteps" -o fox.mp4
 
-# Sharp 768p with high-res refine (Grade-A 8-step Pika LoRA, shift 6.0, split 0.75, --fast-vae, --spark-topk 32, --teacache 0.08)
+# Sharp 768p with high-res refine (Grade-A 8-step Pika LoRA, shift 6.0, split 0.75; pass --upscale-split 0.875 for ~1 refine step faster)
 h3 generate --hq --normalize-audio -p "A red fox trots through fresh snow at dawn, crunching footsteps" -o fox_hq.mp4
 
 # Fastest 480p lossless 4-step generation
@@ -72,7 +79,7 @@ h3 serve --lora flashgen-4step
 # Open http://127.0.0.1:8188 (API docs at /docs, OpenAPI at /openapi.json)
 ```
 
-The Web Studio includes live Apple Silicon telemetry (`GET /v1/info`: chip, active/peak MLX RAM, free disk, `h3-int4`/`vae-int4` readiness), live server ETA (`eta_s` / `elapsed_s` in `/v1/status`), per-job cancellation (`DELETE /v1/jobs?id=...`), persistent history restore (`GET /v1/jobs/list`), one-click **4-bit SVDQuant** quantization buttons (`POST /v1/quantize`), **Turbo 480p / Draft 768p / Sharp 768p / Fast 480p / Standard** presets, **MLX Acceleration** toggles (`Fast VAE`, `Normalize audio`, `Spark Top-K`, `TeaCache`), un-gated Latent Upscale, and one-click **Draft Frame -> Use as First Frame / Animate 5s**.
+The Web Studio includes live Apple Silicon telemetry (`GET /v1/info`: chip, active/peak MLX RAM, free disk, `h3-int4`/`vae-int4`/`vae-fp16` readiness), live server ETA (`eta_s` / `elapsed_s` in `/v1/status`), per-job cancellation (`DELETE /v1/jobs?id=...`), persistent history restore (`GET /v1/jobs/list`), one-click **4-bit SVDQuant** quantization buttons with live layer percentage & progress bar (`POST /v1/quantize`, `quantize_done`/`quantize_total`/`quantize_pct`), **Segments (1–4)** auto-extend chaining, **Variations (1–4)** seed sweeps, **Video VAE** selector (`auto`/`int4`/`fp16`), **Turbo 480p / Draft 768p / Sharp 768p / Fast 480p / Standard** presets, **MLX Acceleration** toggles (`Fast VAE`, `Normalize audio`, `Spark Top-K`, `TeaCache`), un-gated Latent Upscale, and one-click **Draft Frame -> Use as First Frame / Animate 5s**.
 
 ---
 
@@ -131,12 +138,16 @@ All runs below were measured directly on **Apple M4 Max (36.00 GiB Unified Memor
 - **Verified low peak memory footprint:** Measured `5.02 GB` (`480p`) and `5.36 GB` (`768p`) peak footprint with `0` swaps on M4 Max (`--preset low-ram`), compared against `22.38–22.72 GB` when holding `40–50/50` DiT blocks resident.
 - **Zero Python runtime for inference:** Single Rust binary (`h3`) compiles cleanly on Apple Silicon (`macOS` + `ffmpeg` + `xcode-select`) with automatic preset selection (`--preset auto`), short LoRA aliases, and OpenAI-compatible HTTP server (`h3 serve`).
 - **Offline `h3 quantize` works locally:** Shrinks the pruned INT8 DiT checkpoint from `20.97 GB` to `13.48 GB` in `1m14s` on Metal without downloading a second 13.5 GB checkpoint.
-- **ComfyUI parity & IO helpers verified in unit tests:** **107 passed; 0 failed; 1 ignored** with `--no-default-features --features mlx,serve --lib` (including parallel HTTP Range downloads, segment concatenation / last-frame extraction, streaming MP4 writer, custom Metal kernel parity, and ComfyUI reference checks with `cos >= 0.99997` on INT8 DiT blocks and `0.999998` on Video/Audio VAEs).
+- **ComfyUI parity & IO helpers verified in unit tests:** **108 passed; 0 failed; 1 ignored** with `--no-default-features --features mlx,serve --lib` (including swap-usage parser, swap-aware `--preset auto`, quantize progress callback, parallel HTTP Range downloads, segment concatenation / last-frame extraction, streaming MP4 writer, custom Metal kernel parity, and ComfyUI reference checks with `cos >= 0.99997` on INT8 DiT blocks and `0.999998` on Video/Audio VAEs).
 
 ### Tradeoffs & Current Limitations
 - **Generation is still minutes, not real-time:** Even with 4-step FlashGen + `h3-int4` (`--fast`), a 5.17 s 768p clip with audio takes **13.2 minutes** (`620.6 s` / `10.3 min` for 480p INT8; `957.4 s` / `16.0 min` for 768p INT8 low-ram; `1,444.5 s` / `24.1 min` for 768p `--hq` 8-step with 2 refine steps under host swap). Metal VAE v2 + `--fast-vae` + `vae-int4` cut `1280×768` Video VAE decode from **`390.5–483.0 s` → `207.7 s` (`1.88×–2.33×`)**.
 - **Uncontended host-RAM benchmarks pending:** The `h3-int4 --turbo` runs (`334.2 s` at `low-ram`, `354.4–528.5 s` at `24–50/50`) and full 5.17 s `--hq` (`1,444.5 s`) executed with **`12.0–16.76 GB` of pre-existing host swap** on this Mac (`0` process swaps). Clean zero-swap numbers will likely be even faster.
 - **Community hardware data wanted:** All measurements above come from **Apple M4 Max 36 GiB**. If you run M1/M2/M3 or 16–24 GB Macs, please submit your `h3 bench` output via the **Apple Silicon Benchmark** GitHub Issue template.
+- **Validation notes (v0.6.2-mlx.1):**
+  - `--hq` A/B (`1280×768`, 39 f / 1.62 s, `h3-int4 + vae-int4`, `pika-8step`, seed 7): `split = 0.75` (2 refine steps, **default**) sampled in `299.4 s` (`370.6 s` total); `split = 0.875` (1 refine step) sampled in `272.7 s` (`352.3 s` total, `-26.7 s` / ~9% faster sampling; `PSNR 28.47 dB / SSIM 0.8963` vs `0.75`). Kept `0.75` as default for slightly sharper eye/fur micro-contrast; pass `--upscale-split 0.875` when prioritizing speed.
+  - `--seeds` / `--batch` now sample all latents first with DiT loaded once, then decode with Video+Audio VAEs loaded once (`--turbo --length 39 --seeds 10,11`: `224.4 s` total, `0.5 s` single DiT load, `0.00 s` prompt cache hit).
+  - Widening async SSD prefetch from `1` → `2` blocks regressed under `9.5 GiB` host swap (`385.6 s`, `5.24 GB` peak, `2.41M` page faults vs `334.2 s`, `5.21 GB` baseline) and was reverted to `1`.
 - **16 GB / 24 GB Macs are NOT physically benchmarked yet:** All real-checkpoint numbers above were measured on **Apple M4 Max 36 GiB**. Support for 16–24 GB Macs is inferred from the `5.02–5.36 GB` measured peak footprint on `--preset low-ram`, and macOS host overhead varies by active apps.
 - **`--preset low-ram` trades disk/page-cache I/O for RAM:** Streaming `0/50` resident DiT blocks reads weights each step (~84 GB page-cache/SSD reads across 4 steps). Reads do not cause SSD write wear, and `0 swaps` avoids swap writes, but cold SSD reads slow down if macOS evicts pages under tight host RAM.
 - **`h3-int4` and `--fast` trade some fidelity for speed:**
@@ -154,7 +165,7 @@ Every claim above can be checked locally with these commands:
 ```bash
 # 1. Unit & ComfyUI numerical parity tests (no giant checkpoints required)
 cargo test --locked --no-default-features --features mlx,serve --lib
-# Observed on M4 Max: 107 passed; 0 failed; 1 ignored (inpaint::tests::matches_comfyui)
+# Observed on M4 Max: 108 passed; 0 failed; 1 ignored (inpaint::tests::matches_comfyui)
 
 # 2. Standardized paste-ready Apple Silicon benchmark table + synthetic MLX benchmarks
 cargo build --release --locked --no-default-features --features mlx,serve --bin h3 --bin parity
@@ -286,7 +297,7 @@ curl -o out.mp4 -H 'content-type: application/json' localhost:8188/v1/generate \
   -d '{"prompt": "A red fox trots through snow", "seconds": 5, "seed": 3}'
 ```
 
-`POST /v1/generate` accepts `prompt` (required), `width`, `height`, `megapixels`, `aspect`, `seconds` or `length`, `steps`, `seed`, `sampler`, `shift_video`, `shift_audio`, `image` / `last_image` (base64 or `data:` URLs), `fit`, `guides`, `source` / `source_mute` / `mask` / `mask_audio`, `controlnet` / `control_video` / `control_strength` / `control_start` / `control_end`, `ref_images` / `ref_videos` / `ref_audios`, `ref_video_mute`, `ref_image_size`, `lora` / `lora_strength` or `loras: [{"name", "strength"}]` (aliases supported), `upscale`, `upscale_split` (in `(0, 1]`; `1.0` skips high-res DiT refine), `image_only`, `fast_vae`, `normalize_audio`, `no_prompt_cache`, `teacache`, `spark_topk`, and `crf`. `GET /` serves the embedded Web UI, `GET /openapi.json` & `/docs` expose OpenAPI docs, `GET /v1/info` reports Apple Silicon hardware/RAM telemetry + `has_h3_int4`/`has_vae_int4`/`quantize_state`, `POST /v1/quantize` runs offline 4-bit SVDQuant (`{"model": "h3" | "vae"}`) in the background, `GET /v1/status` reports live step progress (`job_id`, `elapsed_s`, `eta_s`), `GET /v1/jobs/list` lists persisted takes for history restore, and `DELETE /v1/jobs?id=<ID>` cancels a queued/running job individually or removes a finished take's folder.
+`POST /v1/generate` accepts `prompt` (required), `width`, `height`, `megapixels`, `aspect`, `seconds` or `length`, `steps`, `seed`, `sampler`, `shift_video`, `shift_audio`, `image` / `last_image` (base64 or `data:` URLs), `fit`, `guides`, `source` / `source_mute` / `mask` / `mask_audio`, `controlnet` / `control_video` / `control_strength` / `control_start` / `control_end`, `ref_images` / `ref_videos` / `ref_audios`, `ref_video_mute`, `ref_image_size`, `lora` / `lora_strength` or `loras: [{"name", "strength"}]` (aliases supported), `upscale`, `upscale_split` (in `(0, 1]`; `1.0` skips high-res DiT refine), `image_only`, `segments` (`1..=4` auto-extend chained clips), `video_vae` (`auto` | `int4` | `fp16`), `fast_vae`, `normalize_audio`, `no_prompt_cache`, `teacache`, `spark_topk`, and `crf`. `GET /` serves the embedded Web UI, `GET /openapi.json` & `/docs` expose OpenAPI docs, `GET /v1/info` reports Apple Silicon hardware/RAM telemetry + `has_h3_int4`/`has_vae_int4`/`has_vae_fp16`/`quantize_state`/`quantize_done`/`quantize_total`/`quantize_pct`, `POST /v1/quantize` runs offline 4-bit SVDQuant (`{"model": "h3" | "vae"}`) in the background, `GET /v1/status` reports live step progress (`job_id`, `elapsed_s`, `eta_s`), `GET /v1/jobs/list` lists persisted takes for history restore, and `DELETE /v1/jobs?id=<ID>` cancels a queued/running job individually or removes a finished take's folder.
 
 ---
 
@@ -296,7 +307,7 @@ Choose a preset with `--preset` (MLX defaults to `auto`, CUDA to `gb24`), load a
 
 | preset | target | DiT blocks on GPU | TE layers on GPU | non-resident weights | notes |
 |---|---|---|---|---|---|
-| `auto` (MLX default) | Apple Silicon | `mac36` (`>=34 GB`), `mac32` (`>=30 GB`), else `low-ram` | `0` (disk stream) | disk (mmap) | scales DiT resident blocks dynamically using `vm_stat` host available RAM to prevent swap/compressor thrash |
+| `auto` (MLX default) | Apple Silicon | `low-ram` if host swap `>= 4 GiB`, else `mac36` (`>=34 GB`), `mac32` (`>=30 GB`), `low-ram` | `0` (disk stream) | disk (mmap) | swap-aware (`sysctl vm.swapusage`) + scales resident blocks via `vm_stat` available RAM to prevent swap/compressor thrash |
 | `mac36` | 36 GB+ Unified Memory | auto (`12 GB` reserve -> `40/50` INT8 / `50/50` INT4) | 0 | disk (mmap) | `vae_tile_batch = 16`, avoids macOS memory compressor thrash |
 | `mac32` | 32 GB Unified Memory | auto (`6.5 GB` reserve) | 0 | disk (mmap) | `vae_tile_batch = 1` |
 | `low-ram` | 16–24 GB Macs / heavy multitasking | 0 | 0 | disk (mmap) | single-linear streaming, `64 MiB` MLX cache, `vae_tile_batch = 4`, **~5.0–5.4 GB peak** |
@@ -336,6 +347,6 @@ Upstream CUDA builds require NVIDIA Ampere+ and CUDA 13 (`cargo build --release`
 - **Guides** (`MiniMaxH3AddGuide`): `--guide PATH[@FRAME]` anchors images or `17k+5` clips; `--guide-audio PATH[@FRAME]` (`--audio-guide`) anchors audio.
 - **Denoise masks** (`SetLatentNoiseMask`): `--source` + `--mask` with trilinear resampling and `--mask-audio follow|keep|generate`.
 - **Fun ControlNet**: `--controlnet NAME` (`models/model_patches/`) with `--control-video`, `--control-strength`, `--control-start`, `--control-end`.
-- **Validation**: `cargo test --locked --no-default-features --features mlx,serve --lib` runs **107 passed; 0 failed; 1 ignored** (verified against upstream ComfyUI reference dumps: dequant, text encoder cos `0.99998`, DiT blocks cos `>= 0.99997`, Video VAE decode cos `0.999998`, Audio VAE decode cos `0.999998`, plus download/media/Metal kernel tests).
+- **Validation**: `cargo test --locked --no-default-features --features mlx,serve --lib` runs **108 passed; 0 failed; 1 ignored** (verified against upstream ComfyUI reference dumps: dequant, text encoder cos `0.99998`, DiT blocks cos `>= 0.99997`, Video VAE decode cos `0.999998`, Audio VAE decode cos `0.999998`, plus download/media/Metal kernel/swap-parser/quantize-progress tests).
 
 *Note: the older `MiniMax-H3-FL2VA-Acc-8Step_comfy` LoRA targets adaLN at a width absent in the pruned checkpoint (skipped as in ComfyUI).*

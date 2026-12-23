@@ -156,6 +156,10 @@ pub enum Preset {
     LowRam,
 }
 
+/// Host swap usage threshold at which `--preset auto` selects `low-ram` (0/50 SSD streaming).
+/// Measured on M4 Max 36 GiB: under elevated host swap, 0/50 beat 40-50/50 resident DiT blocks.
+pub const MAC_SWAP_LOW_RAM_BYTES: usize = 4 << 30;
+
 /// Choose the recommended Apple Silicon memory preset for a given unified memory capacity.
 pub fn mac_preset_for_bytes(bytes: usize) -> Preset {
     const GIB: usize = 1 << 30;
@@ -166,6 +170,14 @@ pub fn mac_preset_for_bytes(bytes: usize) -> Preset {
     } else {
         Preset::LowRam
     }
+}
+
+/// Swap-aware preset choice for Apple Silicon `--preset auto`.
+pub fn mac_auto_preset_for_system(phys_bytes: usize, swap_used: Option<usize>) -> Preset {
+    if swap_used.is_some_and(|s| s >= MAC_SWAP_LOW_RAM_BYTES) {
+        return Preset::LowRam;
+    }
+    mac_preset_for_bytes(phys_bytes)
 }
 
 impl Preset {
@@ -206,8 +218,9 @@ impl Preset {
             Preset::Auto => {
                 #[cfg(feature = "mlx")]
                 {
+                    let swap_used = crate::apple::system_swap_used_bytes();
                     crate::apple::physical_memory()
-                        .map(mac_preset_for_bytes)
+                        .map(|phys| mac_auto_preset_for_system(phys, swap_used))
                         .unwrap_or(Preset::LowRam)
                         .config()
                 }
@@ -441,6 +454,12 @@ mod tests {
         assert_eq!(mac_preset_for_bytes(32 * GIB), Preset::Mac32);
         assert_eq!(mac_preset_for_bytes(36 * GIB), Preset::Mac36);
         assert_eq!(mac_preset_for_bytes(64 * GIB), Preset::Mac36);
+        assert_eq!(mac_auto_preset_for_system(36 * GIB, Some(0)), Preset::Mac36);
+        assert_eq!(mac_auto_preset_for_system(36 * GIB, Some(2 * GIB)), Preset::Mac36);
+        assert_eq!(mac_auto_preset_for_system(36 * GIB, Some(4 * GIB)), Preset::LowRam);
+        assert_eq!(mac_auto_preset_for_system(36 * GIB, Some(12 * GIB)), Preset::LowRam);
+        assert_eq!(mac_auto_preset_for_system(32 * GIB, Some(5 * GIB)), Preset::LowRam);
+        assert_eq!(mac_auto_preset_for_system(36 * GIB, None), Preset::Mac36);
     }
 
     #[test]

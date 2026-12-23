@@ -79,6 +79,17 @@ struct Mem {
 
 impl Mem {
     fn resolve(&self) -> Result<MemoryConfig> {
+        #[cfg(feature = "mlx")]
+        if self.config.is_none() && self.preset == Preset::Auto {
+            if let Some(swap) = h3_rs::apple::system_swap_used_bytes() {
+                if swap >= h3_rs::config::MAC_SWAP_LOW_RAM_BYTES {
+                    eprintln!(
+                        "[h3] host swap used is {} -> --preset auto selected low-ram (0/50 SSD stream)",
+                        format_gib(swap)
+                    );
+                }
+            }
+        }
         let mut m = match &self.config {
             Some(p) => MemoryConfig::from_toml(p)?,
             None => self.preset.config(),
@@ -422,8 +433,9 @@ fn run_doctor(models: &Models) -> Result<()> {
     println!("  backend:         {backend}");
     #[cfg(feature = "mlx")]
     {
+        let swap = h3_rs::apple::system_swap_used_bytes();
         let resolved = h3_rs::apple::physical_memory()
-            .map(h3_rs::config::mac_preset_for_bytes)
+            .map(|phys| h3_rs::config::mac_auto_preset_for_system(phys, swap))
             .unwrap_or(Preset::LowRam)
             .cli_name();
         println!("  default preset:  auto (-> {resolved})");
@@ -441,6 +453,9 @@ fn run_doctor(models: &Models) -> Result<()> {
                 println!("  unified memory:  {}", format_gib(st.physical));
                 if let Some(avail) = h3_rs::apple::system_available_memory() {
                     println!("  host available:  {} (free + inactive)", format_gib(avail));
+                }
+                if let Some(swap) = h3_rs::apple::system_swap_used_bytes() {
+                    println!("  host swap used:  {}", format_gib(swap));
                 }
                 println!("  mlx limit:       {}", format_gib(st.limit));
                 println!(
@@ -532,9 +547,30 @@ fn run_doctor(models: &Models) -> Result<()> {
     let has_fg = models.models_dir.join("loras").join(h3_rs::lora::resolve_alias("flashgen-4step").as_ref()).is_file();
     let has_tm = models.models_dir.join("loras").join(h3_rs::lora::resolve_alias("taomate-3step").as_ref()).is_file();
     let yn = |ok: bool| if ok { "ready" } else { "missing" };
+    let preset_status = |need_up: bool, need_fg: bool, need_tm: bool| -> String {
+        let ok_dit = has_h3 || has_h3_4;
+        let ok_vvae = has_vvae || has_vvae4;
+        let ok_lora = (!need_fg || has_fg) && (!need_tm || has_tm);
+        let ok = ok_dit && has_te && ok_vvae && has_avae && (!need_up || has_up) && ok_lora;
+        if !ok {
+            return "missing".to_string();
+        }
+        let mut notes = Vec::new();
+        if !has_h3 && has_h3_4 {
+            notes.push("h3-int4");
+        }
+        if !has_vvae && has_vvae4 {
+            notes.push("vae-int4");
+        }
+        if notes.is_empty() {
+            "ready".to_string()
+        } else {
+            format!("ready ({})", notes.join(" + "))
+        }
+    };
     println!("  presets:");
-    println!("    --fast     {} (run `h3 download --fast` if missing)", yn(has_h3 && has_te && has_vvae && has_avae && has_up && has_fg));
-    println!("    --turbo    {} (run `h3 download --turbo` if missing)", yn(has_h3 && has_te && has_vvae && has_avae && has_tm));
+    println!("    --fast     {} (run `h3 download --fast` if missing)", preset_status(true, true, false));
+    println!("    --turbo    {} (run `h3 download --turbo` if missing)", preset_status(false, false, true));
     println!("    h3-int4    {} (optional: run `h3 quantize`)", yn(has_h3_4));
     println!("    vae-int4   {} (optional: run `h3 quantize --model vae`)", yn(has_vvae4));
     #[cfg(target_os = "macos")]
@@ -727,6 +763,7 @@ fn main() -> Result<()> {
                     group_size,
                     svd_rank,
                     mixed_precision: mp,
+                    progress: None,
                 })?;
                 println!(
                     "quantized {} layers (protected {} layers): {:.2} GB -> {:.2} GB ({})",
@@ -824,10 +861,17 @@ fn main() -> Result<()> {
                 })
                 .transpose()?
                 .map(|p| p.display().to_string());
-            if turbo && variant.is_none() && models.dit.is_none() && refs.is_empty() {
+            let has_h3_int8 = h3_rs::variants::find("h3").is_ok_and(|v| v.downloaded(&models.models_dir));
+            if variant.is_none() && models.dit.is_none() && refs.is_empty() && (turbo || !has_h3_int8) {
                 if let Ok(v4) = h3_rs::variants::find("h3-int4") {
                     if v4.downloaded(&models.models_dir) {
                         if let Ok(p) = v4.ensure_main(&models.models_dir) {
+                            if !turbo && !has_h3_int8 {
+                                eprintln!(
+                                    "[h3] using local 4-bit DiT ({}); pass --model h3 to fetch INT8",
+                                    p.file_name().and_then(|n| n.to_str()).unwrap_or("h3-int4")
+                                );
+                            }
                             variant_dit = Some(p.display().to_string());
                         }
                     }
@@ -1134,19 +1178,32 @@ fn main() -> Result<()> {
             } else {
                 // Batch / seed sweep / multi-segment auto-extend: load the DiT & VAEs ONCE.
                 let mut eng = pipeline::Engine::new(paths.clone(), None, memc.clone(), dev.clone(), false);
-                eng.preload_with(&loras)?;
-                for (pi, p_text) in prompts.iter().enumerate() {
-                    for &sd in &seed_list {
-                        let out_target = if prompts.len() > 1 && seed_list.len() > 1 {
-                            suffix_output(&output, &format!("{}_s{sd}", pi + 1))
-                        } else if prompts.len() > 1 {
-                            suffix_output(&output, &format!("{}", pi + 1))
-                        } else if seed_list.len() > 1 {
-                            suffix_output(&output, &format!("s{sd}"))
-                        } else {
-                            output.clone()
-                        };
-                        if segments == 1 {
+                if segments == 1 {
+                    // Sample all latents with DiT loaded once, then decode all videos/images with VAEs loaded once.
+                    let all_text_only = image.is_none() && last_image.is_none() && refs.is_empty();
+                    if prompts.len() > 1 && all_text_only && !no_prompt_cache {
+                        for p_text in &prompts {
+                            eng.cache_text_prompt(p_text, false)?;
+                        }
+                        eng.release_vaes();
+                    }
+                    let mut pending: Vec<(Request, pipeline::SampledLatents, String)> = Vec::new();
+                    let sweep_t0 = std::time::Instant::now();
+                    for (pi, p_text) in prompts.iter().enumerate() {
+                        for &sd in &seed_list {
+                            let tag = if prompts.len() > 1 && seed_list.len() > 1 {
+                                format!("{}_s{sd}", pi + 1)
+                            } else if prompts.len() > 1 {
+                                format!("{}", pi + 1)
+                            } else if seed_list.len() > 1 {
+                                format!("s{sd}")
+                            } else {
+                                String::new()
+                            };
+                            let out_target = if tag.is_empty() { output.clone() } else { suffix_output(&output, &tag) };
+                            let lat_target = save_latents.as_deref().map(|lp| {
+                                if tag.is_empty() { lp.to_string() } else { suffix_output(lp, &tag) }
+                            });
                             let req = Request {
                                 prompt: p_text.clone(),
                                 width,
@@ -1178,12 +1235,52 @@ fn main() -> Result<()> {
                                 fast_vae,
                                 normalize_audio,
                                 no_prompt_cache,
-                                output: out_target,
-                                save_latents: save_latents.clone(),
+                                output: out_target.clone(),
+                                save_latents: lat_target.clone(),
                                 crf,
                             };
-                            eng.generate(&req)?;
-                        } else {
+                            let sampled = eng.sample_latents_keep_dit(&req)?;
+                            if let Some(lp) = &lat_target {
+                                pipeline::save_latents(lp, &sampled.zv, &sampled.za)?;
+                                eprintln!("[h3] latents saved to {lp}");
+                            }
+                            pending.push((req, sampled, out_target));
+                        }
+                    }
+                    eng.release_dit();
+                    let was_keep = eng.keep_models();
+                    eng.set_keep_models(true);
+                    let mut dec_err = None;
+                    for (req, sampled, out_target) in &pending {
+                        if let Err(e) = eng.decode_sampled(sampled, req) {
+                            dec_err = Some(e);
+                            break;
+                        }
+                        eprintln!("[h3] rendered -> {out_target}");
+                    }
+                    eng.set_keep_models(was_keep);
+                    eng.release_vaes();
+                    if let Some(e) = dec_err {
+                        return Err(e);
+                    }
+                    eprintln!(
+                        "[h3] batch done: {} output(s) in {:.1}s",
+                        pending.len(),
+                        sweep_t0.elapsed().as_secs_f64()
+                    );
+                } else {
+                    eng.preload_with(&loras)?;
+                    for (pi, p_text) in prompts.iter().enumerate() {
+                        for &sd in &seed_list {
+                            let out_target = if prompts.len() > 1 && seed_list.len() > 1 {
+                                suffix_output(&output, &format!("{}_s{sd}", pi + 1))
+                            } else if prompts.len() > 1 {
+                                suffix_output(&output, &format!("{}", pi + 1))
+                            } else if seed_list.len() > 1 {
+                                suffix_output(&output, &format!("s{sd}"))
+                            } else {
+                                output.clone()
+                            };
                             let mut cur_first = image.clone();
                             let mut seg_files = Vec::with_capacity(segments);
                             let mut temp_files = Vec::new();
@@ -1259,6 +1356,11 @@ fn main() -> Result<()> {
             if models.model.is_none() && models.dit.is_none() {
                 if let Some(v) = h3_rs::variants::choose(&models.models_dir)? {
                     models.model = Some(v.id.to_string());
+                } else if !h3_rs::variants::find("h3").is_ok_and(|v| v.downloaded(&models.models_dir))
+                    && h3_rs::variants::find("h3-int4").is_ok_and(|v| v.downloaded(&models.models_dir))
+                {
+                    eprintln!("[h3] using local h3-int4 checkpoint (pass --model h3 to fetch INT8)");
+                    models.model = Some("h3-int4".to_string());
                 }
             }
             let variant = models.variant()?;

@@ -1506,6 +1506,7 @@ mod tests {
             group_size: 128,
             svd_rank: 32,
             mixed_precision: mp,
+            progress: None,
         })?;
         assert_eq!(rep.quantized_layers, 4);
 

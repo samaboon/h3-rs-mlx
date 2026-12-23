@@ -111,6 +111,10 @@ struct GenRequest {
     upscale_split: Option<f64>,
     #[serde(default)]
     image_only: bool,
+    /// Chain 1..=4 segments using each segment's last frame as the next first frame.
+    segments: Option<usize>,
+    /// Optional per-request Video VAE selector: "auto" | "int4" | "fp16" (must exist locally).
+    video_vae: Option<String>,
     teacache: Option<f64>,
     spark_topk: Option<usize>,
     #[serde(default)]
@@ -423,6 +427,8 @@ fn to_request(g: GenRequest, d: &Defaults, dir: &std::path::Path) -> Result<Requ
 
 /// The engine thread: runs jobs one at a time.
 fn worker(mut eng: Engine, defaults: Defaults, jobs: std_mpsc::Receiver<Job>, pending: Arc<AtomicUsize>) {
+    let default_vvae_path = eng.video_vae_path().to_path_buf();
+    let models_dir = defaults.loras_dir.parent().unwrap_or(&defaults.loras_dir).to_path_buf();
     for job in jobs {
         let name = job.name.clone();
         if crate::progress::is_cancelled(job.gen) || crate::progress::is_job_cancelled(&name) {
@@ -442,10 +448,57 @@ fn worker(mut eng: Engine, defaults: Defaults, jobs: std_mpsc::Receiver<Job>, pe
         let want_bytes = job.done.is_some();
         let dir = std::env::temp_dir().join(&name);
         let mut scratch = Scratch(dir.clone(), false);
+        let segs = job.req.segments.unwrap_or(1).clamp(1, 4);
+        let vvae_choice = job.req.video_vae.as_deref().map(|s| s.trim().to_ascii_lowercase());
         let r = std::fs::create_dir_all(&dir).map_err(anyhow::Error::from).and_then(|_| {
+            let target_vvae = match vvae_choice.as_deref() {
+                None | Some("") | Some("auto") => default_vvae_path.clone(),
+                Some("int4") => {
+                    let p = models_dir.join("vae/minimax_h3_video_vae_int4_svdquant.safetensors");
+                    if !p.is_file() {
+                        anyhow::bail!("4-bit Video VAE not found locally; quantize it first");
+                    }
+                    p
+                }
+                Some("fp16") => {
+                    let p = models_dir.join("vae/minimax_h3_video_vae_fp16.safetensors");
+                    if !p.is_file() {
+                        anyhow::bail!("FP16 Video VAE not found locally");
+                    }
+                    p
+                }
+                Some(other) => anyhow::bail!("video_vae must be auto, int4, or fp16, got {other}"),
+            };
+            eng.set_video_vae_override(target_vvae);
             let req = to_request(job.req, &defaults, &dir)?;
             let ct = if req.image_only { "image/png" } else { "video/mp4" };
-            eng.generate(&req)?;
+            if segs == 1 || req.image_only {
+                eng.generate(&req)?;
+            } else {
+                let mut cur_first = req.first_frame.clone();
+                let mut seg_files = Vec::with_capacity(segs);
+                let mut temp_files = Vec::new();
+                for seg in 0..segs {
+                    let seg_out = dir.join(format!("seg{}.mp4", seg + 1)).display().to_string();
+                    let mut seg_req = req.clone();
+                    seg_req.seed = req.seed.wrapping_add(seg as u64);
+                    seg_req.first_frame = cur_first.clone();
+                    seg_req.last_frame = if seg + 1 == segs { req.last_frame.clone() } else { None };
+                    seg_req.output = seg_out.clone();
+                    eng.generate(&seg_req)?;
+                    if seg + 1 < segs {
+                        let kf = dir.join(format!("seg_kf_{}.png", seg + 1)).display().to_string();
+                        crate::media::extract_last_frame(&seg_out, &kf)?;
+                        cur_first = Some(kf.clone());
+                        temp_files.push(kf);
+                    }
+                    seg_files.push(seg_out);
+                }
+                crate::media::concat_mp4_segments(&seg_files, &req.output, req.crf)?;
+                for f in seg_files.into_iter().chain(temp_files) {
+                    let _ = std::fs::remove_file(f);
+                }
+            }
             let bytes = if want_bytes { std::fs::read(&req.output)? } else { Vec::new() };
             Ok((bytes, ct))
         });
@@ -538,9 +591,16 @@ fn job_id(req: &HttpRequest) -> Option<String> {
     is_job_name(id).then(|| id.to_string())
 }
 
-fn quantize_state() -> &'static Mutex<String> {
-    static Q: OnceLock<Mutex<String>> = OnceLock::new();
-    Q.get_or_init(|| Mutex::new("idle".to_string()))
+#[derive(Clone)]
+struct QuantizeProgress {
+    state: String,
+    done: usize,
+    total: usize,
+}
+
+fn quantize_state() -> &'static Mutex<QuantizeProgress> {
+    static Q: OnceLock<Mutex<QuantizeProgress>> = OnceLock::new();
+    Q.get_or_init(|| Mutex::new(QuantizeProgress { state: "idle".to_string(), done: 0, total: 0 }))
 }
 
 #[derive(Deserialize)]
@@ -592,24 +652,42 @@ async fn start_quantize(models_dir: PathBuf, body: Bytes) -> HttpResponse {
         }
         {
             let mut st = quantize_state().lock().unwrap();
-            if st.starts_with("running:") {
-                return error(StatusCode::CONFLICT, format!("quantize already in progress ({st})"));
+            if st.state.starts_with("running:") {
+                return error(StatusCode::CONFLICT, format!("quantize already in progress ({})", st.state));
             }
-            *st = format!("running: {label}");
+            st.state = format!("running: {label}");
+            st.done = 0;
+            st.total = 0;
         }
         std::thread::spawn(move || {
+            let label_cb = label;
             let res = crate::quantize::quantize_checkpoint(&crate::quantize::QuantizeOptions {
                 input,
                 output: out_path,
                 group_size: 128,
                 svd_rank: 32,
                 mixed_precision: crate::config::MixedPrecisionConfig::default(),
+                progress: Some(Arc::new(move |done, total| {
+                    let mut st = quantize_state().lock().unwrap();
+                    st.done = done;
+                    st.total = total;
+                    if total > 0 {
+                        let pct = (done * 100) / total;
+                        st.state = format!("running: {label_cb} ({done}/{total} · {pct}%)");
+                    }
+                })),
             });
             let mut st = quantize_state().lock().unwrap();
-            *st = match res {
-                Ok(rep) => format!("done: {label} ({:.2} GB)", rep.output_bytes as f64 / 1e9),
-                Err(e) => format!("failed: {e:#}"),
-            };
+            match res {
+                Ok(rep) => {
+                    st.done = rep.quantized_layers;
+                    st.total = rep.quantized_layers;
+                    st.state = format!("done: {label} ({:.2} GB)", rep.output_bytes as f64 / 1e9);
+                }
+                Err(e) => {
+                    st.state = format!("failed: {e:#}");
+                }
+            }
         });
         HttpResponse::Accepted().json(&serde_json::json!({ "state": format!("running: {label}") }))
     }
@@ -814,7 +892,13 @@ async fn serve(jobs: std_mpsc::Sender<Job>, pending: Arc<AtomicUsize>, addr: Str
                 );
                 i["has_h3_int4"] = serde_json::json!(models_dir.join("diffusion_models/minimax_h3_fl2va_int4_svdquant.safetensors").is_file());
                 i["has_vae_int4"] = serde_json::json!(models_dir.join("vae/minimax_h3_video_vae_int4_svdquant.safetensors").is_file());
-                i["quantize_state"] = serde_json::json!(quantize_state().lock().unwrap().clone());
+                i["has_vae_fp16"] = serde_json::json!(models_dir.join("vae/minimax_h3_video_vae_fp16.safetensors").is_file());
+                let qp = quantize_state().lock().unwrap().clone();
+                let qpct = if qp.total > 0 { ((qp.done * 100) / qp.total).min(100) } else { 0 };
+                i["quantize_state"] = serde_json::json!(qp.state);
+                i["quantize_done"] = serde_json::json!(qp.done);
+                i["quantize_total"] = serde_json::json!(qp.total);
+                i["quantize_pct"] = serde_json::json!(qpct);
                 #[cfg(feature = "mlx")]
                 {
                     i["chip"] = serde_json::json!(crate::apple::chip_brand());

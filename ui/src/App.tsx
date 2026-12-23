@@ -88,6 +88,9 @@ interface Saved {
   normalizeAudio: boolean;
   sparkTopk: number;
   teacache: number;
+  clipSegments: number;
+  variations: number;
+  videoVae: "auto" | "int4" | "fp16";
 }
 
 function loadSaved(): Partial<Saved> {
@@ -284,6 +287,9 @@ export function App() {
   const [normalizeAudio, setNormalizeAudio] = createSignal(saved.normalizeAudio ?? false);
   const [sparkTopk, setSparkTopk] = createSignal(saved.sparkTopk ?? 0);
   const [teacache, setTeacache] = createSignal(saved.teacache ?? 0);
+  const [clipSegments, setClipSegments] = createSignal(saved.clipSegments ?? 1);
+  const [variations, setVariations] = createSignal(saved.variations ?? 1);
+  const [videoVae, setVideoVae] = createSignal<Saved["videoVae"]>(saved.videoVae ?? "auto");
   const [advanced, setAdvanced] = createSignal(false);
 
   const [first, setFirst] = createSignal<Picked | null>(null);
@@ -362,7 +368,7 @@ export function App() {
   const refreshInfo = () => fetchInfo().then(setInfo).catch(() => {});
 
   createEffect(
-    () => JSON.stringify({ mode: mode(), prompt: prompt(), aspect: aspect(), mp: mp(), seconds: seconds(), steps: steps(), seed: seed(), loras: loras(), sampler: sampler(), shiftV: shiftV(), shiftA: shiftA(), crf: crf(), fit: fit(), refSize: refSize(), mute: mute(), custom: custom(), cw: cw(), ch: ch(), upscale: upscale(), factor: factor(), split: split(), fastVae: fastVae(), normalizeAudio: normalizeAudio(), sparkTopk: sparkTopk(), teacache: teacache() }),
+    () => JSON.stringify({ mode: mode(), prompt: prompt(), aspect: aspect(), mp: mp(), seconds: seconds(), steps: steps(), seed: seed(), loras: loras(), sampler: sampler(), shiftV: shiftV(), shiftA: shiftA(), crf: crf(), fit: fit(), refSize: refSize(), mute: mute(), custom: custom(), cw: cw(), ch: ch(), upscale: upscale(), factor: factor(), split: split(), fastVae: fastVae(), normalizeAudio: normalizeAudio(), sparkTopk: sparkTopk(), teacache: teacache(), clipSegments: clipSegments(), variations: variations(), videoVae: videoVae() }),
     (json) => {
       try {
         localStorage.setItem(STORE, json);
@@ -545,6 +551,8 @@ export function App() {
       spark_topk: sparkTopk() > 0 ? sparkTopk() : undefined,
       teacache: teacache() > 0 ? teacache() : undefined,
       image_only: imageOnlyRun || undefined,
+      segments: !imageOnlyRun && clipSegments() > 1 ? clipSegments() : undefined,
+      video_vae: videoVae() !== "auto" ? videoVae() : undefined,
     };
     if (upscaling() && !imageOnlyRun) {
       req.upscale = factor();
@@ -622,22 +630,29 @@ export function App() {
         .catch(() => {});
     }, 450);
     try {
-      const { req, seed: sd } = await request(imageOnlyRun);
-      const { blob, job, isImage } = await generate(req, abort.signal);
-      const url = URL.createObjectURL(blob);
-      const id = nextId++;
-      let dur = 0;
-      if (!isImage) {
-        const probe = document.createElement("video");
-        dur = await new Promise<number>((ok) => {
-          probe.onloadedmetadata = () => ok(probe.duration);
-          probe.onerror = () => ok(nFrames() / FPS);
-          probe.src = url;
-        });
+      const { req: baseReq, seed: baseSeed } = await request(imageOnlyRun);
+      const count = imageOnlyRun ? 1 : Math.max(1, Math.min(4, variations()));
+      for (let vi = 0; vi < count; vi++) {
+        const sd = baseSeed + vi;
+        const req: GenerateRequest = { ...baseReq, seed: sd };
+        const varLabel = count > 1 ? `${label} · var ${vi + 1}/${count}` : baseReq.segments && baseReq.segments > 1 ? `${label} ×${baseReq.segments}` : label;
+        const runT0 = performance.now();
+        const { blob, job, isImage } = await generate(req, abort.signal);
+        const url = URL.createObjectURL(blob);
+        const id = nextId++;
+        let dur = 0;
+        if (!isImage) {
+          const probe = document.createElement("video");
+          dur = await new Promise<number>((ok) => {
+            probe.onloadedmetadata = () => ok(probe.duration);
+            probe.onerror = () => ok((nFrames() / FPS) * (baseReq.segments ?? 1));
+            probe.src = url;
+          });
+        }
+        setTakes((t) => [{ id, job, kind: isImage ? "image" : "video", blob, url, prompt: req.prompt, seed: sd, spec: varLabel, seconds: dur, took: (performance.now() - runT0) / 1000, mode: m }, ...t]);
+        setCurrent(id);
+        refreshInfo();
       }
-      setTakes((t) => [{ id, job, kind: isImage ? "image" : "video", blob, url, prompt: req.prompt, seed: sd, spec: label, seconds: dur, took: (performance.now() - t0) / 1000, mode: m }, ...t]);
-      setCurrent(id);
-      refreshInfo();
     } catch (e: any) {
       if (e.name !== "AbortError") setError(e.message);
     } finally {
@@ -1283,7 +1298,22 @@ export function App() {
             <div>
               <div class={sectionLabel}>Length</div>
               <Slider label="Duration" value={seconds()} min={1} max={30} step={0.5} digits={1} unit=" s" onChange={setSeconds} />
-              <p class="font-mono text-xs text-ink-400">{nFrames()} frames at {FPS} fps</p>
+              <p class="font-mono text-xs text-ink-400">
+                {nFrames()} frames at {FPS} fps{clipSegments() > 1 ? ` × ${clipSegments()} segments` : ""}
+              </p>
+              <div class="mt-2">
+                <div class="mb-1 text-xs text-ink-300">Segments (auto-extend)</div>
+                <Segmented
+                  value={clipSegments()}
+                  onChange={setClipSegments}
+                  options={[
+                    { value: 1, label: "1" },
+                    { value: 2, label: "2" },
+                    { value: 3, label: "3" },
+                    { value: 4, label: "4" },
+                  ]}
+                />
+              </div>
             </div>
 
             <div>
@@ -1309,6 +1339,19 @@ export function App() {
                   </button>
                 </span>
               </label>
+              <div class="mt-1.5">
+                <div class="mb-1 text-xs text-ink-300">Variations (seed sweep)</div>
+                <Segmented
+                  value={variations()}
+                  onChange={setVariations}
+                  options={[
+                    { value: 1, label: "1" },
+                    { value: 2, label: "2" },
+                    { value: 3, label: "3" },
+                    { value: 4, label: "4" },
+                  ]}
+                />
+              </div>
             </div>
 
             <div>
@@ -1353,6 +1396,22 @@ export function App() {
                     { value: 0, label: "Dense" },
                     { value: 32, label: "Top-32", hint: "Up to ~3.5× attention speedup" },
                     { value: 64, label: "Top-64" },
+                  ]}
+                />
+              </div>
+              <div class="mt-2.5">
+                <div class="mb-1 text-xs text-ink-300">Video VAE</div>
+                <Segmented
+                  value={videoVae()}
+                  onChange={(v) => {
+                    if (v === "int4" && !info()?.has_vae_int4) return;
+                    if (v === "fp16" && !info()?.has_vae_fp16) return;
+                    setVideoVae(v);
+                  }}
+                  options={[
+                    { value: "auto", label: "Auto" },
+                    { value: "int4", label: info()?.has_vae_int4 ? "INT4" : "INT4 (—)", hint: info()?.has_vae_int4 ? "4-bit SVDQuant Video VAE (fast, low RAM)" : "Quantize vae-int4 first" },
+                    { value: "fp16", label: info()?.has_vae_fp16 ? "FP16" : "FP16 (—)", hint: info()?.has_vae_fp16 ? "Full FP16 Video VAE" : "FP16 Video VAE not present locally" },
                   ]}
                 />
               </div>
@@ -1429,7 +1488,14 @@ export function App() {
                 </button>
               </div>
               <Show when={info()?.quantize_state && info()!.quantize_state !== "idle"}>
-                <p class="mt-1.5 font-mono text-[11px] text-ink-400">{info()!.quantize_state}</p>
+                <div class="mt-1.5">
+                  <p class="font-mono text-[11px] text-ink-400">{info()!.quantize_state}</p>
+                  <Show when={(info()?.quantize_state ?? "").startsWith("running:") && (info()?.quantize_total ?? 0) > 0}>
+                    <div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-ink-800">
+                      <div class="h-full bg-amber-400 transition-all duration-300" style={{ width: `${Math.min(100, info()?.quantize_pct ?? 0)}%` }} />
+                    </div>
+                  </Show>
+                </div>
               </Show>
             </div>
 

@@ -116,6 +116,8 @@
           "upscale": { "type": "number", "minimum": 1, "maximum": 4, "description": "Sample at the requested size, upscale the latent N times with the MiniMax H3 latent upscaler, and finish the remaining steps at that larger size, which is the size of the returned video (cheaper than sampling everything at N times the size). 0 or 1 turns it off. Needs the upscaler model (`upscaler` in `GET /v1/info` is null without it), otherwise the request fails." },
           "upscale_split": { "type": "number", "exclusiveMinimum": 0, "maximum": 1, "default": 0.5, "description": "With `upscale`: fraction of the steps sampled at the low resolution (`1.0` = pure latent upscale with no high-res DiT pass)." },
           "image_only": { "type": "boolean", "default": false, "description": "Single-frame image generation (skips audio VAE and ffmpeg, returns `image/png`)." },
+          "segments": { "type": "integer", "minimum": 1, "maximum": 4, "default": 1, "description": "Chain 1..=4 segments using each segment's last frame as the next first frame." },
+          "video_vae": { "type": "string", "enum": ["auto", "int4", "fp16"], "default": "auto", "description": "Optional Video VAE selector (must exist locally)." },
           "teacache": { "type": "number", "minimum": 0, "default": 0.0, "description": "Opt-in TeaCache relative-L1 step reuse threshold (0 disables reuse for 100% lossless output)." },
           "spark_topk": { "type": "integer", "minimum": 0, "default": 0, "description": "Opt-in Spark-H3 top-K sparse attention blocks per query group (0 disables sparse attention for 100% dense attention)." },
           "crf": { "type": "integer", "default": 18, "description": "H.264 quality, lower is better." }
@@ -136,7 +138,14 @@
           "upscaler": { "type": ["string", "null"], "description": "The latent upscaler checkpoint, when installed (needed by `upscale`)." },
           "loras": { "type": "array", "items": { "type": "string" }, "description": "LoRA files the server can load." },
           "memory": { "type": "object", "description": "The memory configuration in effect." },
-          "queued": { "type": "integer", "description": "Requests waiting or running." }
+          "queued": { "type": "integer", "description": "Requests waiting or running." },
+          "has_h3_int4": { "type": "boolean" },
+          "has_vae_int4": { "type": "boolean" },
+          "has_vae_fp16": { "type": "boolean" },
+          "quantize_state": { "type": "string" },
+          "quantize_done": { "type": "integer" },
+          "quantize_total": { "type": "integer" },
+          "quantize_pct": { "type": "integer" }
         }
       },
       "Status": {

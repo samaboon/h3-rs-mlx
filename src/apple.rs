@@ -111,6 +111,35 @@ pub fn system_available_memory() -> Option<usize> {
     parse_vm_stat_available_bytes(std::str::from_utf8(&output.stdout).ok()?)
 }
 
+/// Parse `/usr/sbin/sysctl -n vm.swapusage` output and return the `used` swap size in bytes.
+/// Example input: `"total = 10240.00M  used = 9824.06M  free = 415.94M  (encrypted)"`.
+pub fn parse_swap_used_bytes(sysctl_output: &str) -> Option<usize> {
+    let after_used = sysctl_output.split("used =").nth(1)?.trim_start();
+    let token = after_used.split_whitespace().next()?;
+    let (num_s, mult) = match token.as_bytes().last().copied()? {
+        b'K' | b'k' => (&token[..token.len() - 1], 1024.0f64),
+        b'M' | b'm' => (&token[..token.len() - 1], (1u64 << 20) as f64),
+        b'G' | b'g' => (&token[..token.len() - 1], (1u64 << 30) as f64),
+        b'T' | b't' => (&token[..token.len() - 1], (1u64 << 40) as f64),
+        b'B' | b'b' => (&token[..token.len() - 1], 1.0f64),
+        _ => (token, 1.0f64),
+    };
+    let val: f64 = num_s.parse().ok()?;
+    (val.is_finite() && val >= 0.0).then(|| (val * mult) as usize)
+}
+
+/// Best-effort query of macOS host swap usage in bytes via `sysctl -n vm.swapusage`.
+pub fn system_swap_used_bytes() -> Option<usize> {
+    let output = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "vm.swapusage"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_swap_used_bytes(std::str::from_utf8(&output.stdout).ok()?)
+}
+
 pub fn wired_limit_mb() -> Option<u64> {
     let output = std::process::Command::new("/usr/sbin/sysctl")
         .args(["-n", "iogpu.wired_limit_mb"])
@@ -1887,5 +1916,17 @@ Pages wired down:                             257792.
         let got = parse_vm_stat_available_bytes(sample).expect("parsed");
         assert_eq!(got, (735055 + 514244 + 11038) * 16384);
         assert!(parse_vm_stat_available_bytes("invalid output").is_none());
+    }
+
+    #[test]
+    fn parse_swap_used_bytes_parses_macos_output() {
+        let s = "total = 10240.00M  used = 9824.06M  free = 415.94M  (encrypted)\n";
+        let got = parse_swap_used_bytes(s).expect("parsed");
+        assert_eq!(got, (9824.06 * (1u64 << 20) as f64) as usize);
+        let zero = "total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)\n";
+        assert_eq!(parse_swap_used_bytes(zero), Some(0));
+        let gb = "total = 16.00G  used = 4.50G  free = 11.50G  (encrypted)";
+        assert_eq!(parse_swap_used_bytes(gb), Some((4.5 * (1u64 << 30) as f64) as usize));
+        assert!(parse_swap_used_bytes("invalid").is_none());
     }
 }

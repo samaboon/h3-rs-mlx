@@ -536,6 +536,45 @@ impl Engine {
         Ok(self.vvae.as_mut().unwrap())
     }
 
+    pub fn video_vae_path(&self) -> &Path {
+        &self.paths.video_vae
+    }
+
+    /// Switch the Video VAE checkpoint path (drops the cached Video VAE if the path changed).
+    pub fn set_video_vae_override(&mut self, path: PathBuf) {
+        if self.paths.video_vae != path {
+            self.vvae = None;
+            self.paths.video_vae = path;
+            crate::kernels::trim_pool();
+        }
+    }
+
+    /// Pre-encode a text-only prompt into the prompt cache before loading DiT for `--batch` sweeps.
+    pub fn cache_text_prompt(&mut self, prompt: &str, no_prompt_cache: bool) -> Result<()> {
+        let _ = self.encode_cached(prompt, false, &[], &[], no_prompt_cache)?;
+        Ok(())
+    }
+
+    pub fn release_dit(&mut self) {
+        self.dit = None;
+        crate::kernels::trim_pool();
+    }
+
+    pub fn release_vaes(&mut self) {
+        self.vvae = None;
+        self.avae = None;
+        self.aenc = None;
+        crate::kernels::trim_pool();
+    }
+
+    pub fn keep_models(&self) -> bool {
+        self.keep
+    }
+
+    pub fn set_keep_models(&mut self, keep: bool) {
+        self.keep = keep;
+    }
+
     fn prompt_cache_key(&self, prompt: &str, ref_mode: bool, images: &[Tensor], ref_items: &[RefItem]) -> Result<String> {
         let mut h = Hash128::new();
         h.update_bytes(b"h3-prompt-cache-v1");
@@ -768,10 +807,54 @@ pub fn generate(req: &Request, paths: &ModelPaths, mem: &MemoryConfig, dev: &Dev
     eng.generate(req)
 }
 
+/// Sampled video/audio latents returned by [`Engine::sample_latents`].
+pub struct SampledLatents {
+    pub zv: Tensor,
+    pub za: Tensor,
+    pub frame_count: usize,
+    pub image_only: bool,
+}
+
 impl Engine {
 pub fn generate(&mut self, req: &Request) -> Result<()> {
-    let dev = &self.dev.clone();
     let t_start = Instant::now();
+    let sampled = self.sample_latents_inner(req, true)?;
+    if let Some(p) = &req.save_latents {
+        save_latents(p, &sampled.zv, &sampled.za)?;
+        log::info(&format!("latents saved to {p}"));
+    }
+    self.decode_sampled(&sampled, req)?;
+    log::info(&format!("done in {:.1}s -> {}", t_start.elapsed().as_secs_f64(), req.output));
+    Ok(())
+}
+
+/// Decode pre-sampled latents using the request's `fast_vae` / `normalize_audio` / `crf` / `output` settings.
+pub fn decode_sampled(&mut self, sampled: &SampledLatents, req: &Request) -> Result<()> {
+    let saved_fast_vae = self.mem.fast_vae;
+    let saved_norm_audio = self.mem.normalize_audio;
+    self.mem.fast_vae = saved_fast_vae || req.fast_vae;
+    self.mem.normalize_audio = saved_norm_audio || req.normalize_audio;
+    let dec_res = if sampled.image_only {
+        self.decode_frames_u8(&sampled.zv, 1)
+            .and_then(|frames| media::save_image_u8(&req.output, frames.h, frames.w, frames.frame_bytes(0)))
+    } else {
+        self.decode_and_write(&sampled.zv, &sampled.za, sampled.frame_count, &req.output, req.crf)
+    };
+    self.mem.fast_vae = saved_fast_vae;
+    self.mem.normalize_audio = saved_norm_audio;
+    if let Some(vvae) = self.vvae.as_mut() {
+        vvae.set_fast_vae(saved_fast_vae);
+    }
+    dec_res
+}
+
+/// Run text/VAE encoding and DiT sampling, keeping the DiT resident for batch/seed sweeps.
+pub fn sample_latents_keep_dit(&mut self, req: &Request) -> Result<SampledLatents> {
+    self.sample_latents_inner(req, false)
+}
+
+fn sample_latents_inner(&mut self, req: &Request, release_dit: bool) -> Result<SampledLatents> {
+    let dev = &self.dev.clone();
     let first = req.first_frame.as_deref().map(media::load_image).transpose()?;
     let last = req.last_frame.as_deref().map(media::load_image).transpose()?;
     let src_aspect = first.as_ref().or(last.as_ref()).map(|i| (i.dim(1).unwrap() as f64, i.dim(0).unwrap() as f64)).or(req.aspect);
@@ -1354,32 +1437,11 @@ pub fn generate(&mut self, req: &Request) -> Result<()> {
         _ => (first_pass.xv, first_pass.xa),
     };
     log::info(&format!("sampling done in {:.1}s", t2.elapsed().as_secs_f64()));
-    self.release("dit");
+    if release_dit {
+        self.release("dit");
+    }
     let za = (za / audio_scale)?; // carried -> own audio latent
-
-    if let Some(p) = &req.save_latents {
-        save_latents(p, &zv, &za)?;
-        log::info(&format!("latents saved to {p}"));
-    }
-
-    let saved_fast_vae = self.mem.fast_vae;
-    let saved_norm_audio = self.mem.normalize_audio;
-    self.mem.fast_vae = saved_fast_vae || req.fast_vae;
-    self.mem.normalize_audio = saved_norm_audio || req.normalize_audio;
-    let dec_res = if image_only {
-        self.decode_frames_u8(&zv, 1)
-            .and_then(|frames| media::save_image_u8(&req.output, frames.h, frames.w, frames.frame_bytes(0)))
-    } else {
-        self.decode_and_write(&zv, &za, frame_count, &req.output, req.crf)
-    };
-    self.mem.fast_vae = saved_fast_vae;
-    self.mem.normalize_audio = saved_norm_audio;
-    if let Some(vvae) = self.vvae.as_mut() {
-        vvae.set_fast_vae(saved_fast_vae);
-    }
-    dec_res?;
-    log::info(&format!("done in {:.1}s -> {}", t_start.elapsed().as_secs_f64(), req.output));
-    Ok(())
+    Ok(SampledLatents { zv, za, frame_count, image_only })
 }
 
 /// Decode a video latent to `[F, 3, H, W]` frames in [0, 1] (at most `frame_count` of them).

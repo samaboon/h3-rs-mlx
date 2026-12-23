@@ -17,13 +17,15 @@ use crate::config::MixedPrecisionConfig;
 use crate::dit::log;
 use crate::weights::SafeFile;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct QuantizeOptions {
     pub input: PathBuf,
     pub output: PathBuf,
     pub group_size: usize,
     pub svd_rank: usize,
     pub mixed_precision: MixedPrecisionConfig,
+    /// Optional layer-level progress callback `(done, total)`.
+    pub progress: Option<std::sync::Arc<dyn Fn(usize, usize) + Send + Sync>>,
 }
 
 #[derive(Debug, Clone)]
@@ -580,6 +582,9 @@ pub fn quantize_checkpoint(opts: &QuantizeOptions) -> Result<QuantizeReport> {
     }
 
     let total_targets = targets.len();
+    if let Some(cb) = &opts.progress {
+        cb(0, total_targets);
+    }
     for (idx, (prefix, n, k, is_int8, conf)) in targets.into_iter().enumerate() {
         log::info(&format!(
             "[quantize {}/{total_targets}] {prefix} ({n}x{k}, rank={})",
@@ -629,6 +634,9 @@ pub fn quantize_checkpoint(opts: &QuantizeOptions) -> Result<QuantizeReport> {
         writer.write_raw(&format!("{prefix}.comfy_quant"), "U8", &[conf_bytes.len()], &conf_bytes)?;
 
         quantized_layers += 1;
+        if let Some(cb) = &opts.progress {
+            cb(idx + 1, total_targets);
+        }
         if quantized_layers.is_multiple_of(8) {
             let _ = mlx_rs::memory::clear_cache();
         }
@@ -858,6 +866,7 @@ mod tests {
             group_size: 64,
             svd_rank: 16,
             mixed_precision: mp.clone(),
+            progress: None,
         })?;
         // 4 linears in block 1 quantized; blocks 0 & 2 + adaln + heads protected
         assert_eq!(rep.quantized_layers, 4);
@@ -920,6 +929,7 @@ mod tests {
             group_size: 128,
             svd_rank: 32,
             mixed_precision: MixedPrecisionConfig::default(),
+            progress: None,
         })
         .unwrap_err();
         assert!(format!("{err:#}").contains("must differ"), "unexpected err: {err:#}");
@@ -964,15 +974,21 @@ mod tests {
         let mut mp = MixedPrecisionConfig::default();
         mp.protect_first_blocks = 1;
         mp.protect_last_blocks = 1;
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(usize, usize)>::new()));
+        let ev_cb = events.clone();
         let rep = quantize_checkpoint(&QuantizeOptions {
             input: src,
             output: dst.clone(),
             group_size: 128,
             svd_rank: 16,
             mixed_precision: mp,
+            progress: Some(std::sync::Arc::new(move |done, total| {
+                ev_cb.lock().unwrap().push((done, total));
+            })),
         })?;
         // Only middle block 1 (4 linears) should be quantized; blocks 0, 2, x_embedder, proj_out protected.
         assert_eq!(rep.quantized_layers, 4);
+        assert_eq!(*events.lock().unwrap(), vec![(0, 4), (1, 4), (2, 4), (3, 4), (4, 4)]);
         assert!(dst.is_file());
 
         let _ = std::fs::remove_dir_all(&dir);

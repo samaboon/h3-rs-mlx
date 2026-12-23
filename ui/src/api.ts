@@ -40,6 +40,10 @@ export interface GenerateRequest {
   /** With `upscale`: fraction of the steps sampled at the low resolution. */
   upscale_split?: number;
   image_only?: boolean;
+  /** Chain 1..=4 segments using each segment's last frame as the next first frame. */
+  segments?: number;
+  /** Per-request Video VAE selector ("auto" | "int4" | "fp16") when files exist locally. */
+  video_vae?: "auto" | "int4" | "fp16";
   teacache?: number;
   spark_topk?: number;
   fast_vae?: boolean;
@@ -72,7 +76,11 @@ export interface Info {
   free_disk_gb?: number | null;
   has_h3_int4?: boolean;
   has_vae_int4?: boolean;
+  has_vae_fp16?: boolean;
   quantize_state?: string;
+  quantize_done?: number;
+  quantize_total?: number;
+  quantize_pct?: number;
 }
 
 export interface Status {
