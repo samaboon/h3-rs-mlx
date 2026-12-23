@@ -31,7 +31,13 @@ cd h3-rs-mlx
 ./install.sh --from-source
 ```
 
-**Or install via Homebrew tap template** (see [docs/HOMEBREW.md](docs/HOMEBREW.md) for publishing `samaboon/homebrew-tap` externally without adding `.rb` files to this repo).
+**Homebrew (Apple Silicon, macOS 15+, auto-installs `ffmpeg`):**
+
+```sh
+brew install samaboon/tap/h3-rs-mlx
+```
+
+*(Maintainer formula lives in [samaboon/homebrew-tap](https://github.com/samaboon/homebrew-tap); see [docs/HOMEBREW.md](docs/HOMEBREW.md).)*
 
 `install.sh` installs `h3` + `mlx.metallib` into `~/.local/bin` and runs `h3 doctor` (showing chip memory, default preset, preset readiness for `--fast`/`--turbo`/`h3-int4`/`vae-int4`, active video encoder, and free disk space). Optionally run `h3 download --fast` or `h3 download --turbo` first to pre-fetch the bundle via 4-stream parallel HTTP Range downloads with an upfront free-disk check.
 
