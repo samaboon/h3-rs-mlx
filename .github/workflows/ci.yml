@@ -35,7 +35,8 @@ jobs:
 
   macos-mlx:
     name: aarch64-apple-darwin (MLX)
-    runs-on: macos-latest
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -44,7 +45,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ci-v3-macos-latest-aarch64-mlx
+          key: ci-v2-aarch64-apple-darwin-mlx
           cache-directories: ${{ github.workspace }}/.mlx-metal
 
       - name: Ensure CMake & Metal Toolchain

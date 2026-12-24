@@ -1,6 +1,6 @@
 # h3-rs-mlx
 
-[![CI (Apple Silicon MLX)](https://github.com/samaboon/h3-rs-mlx/actions/workflows/ci.yml/badge.svg)](https://github.com/samaboon/h3-rs-mlx/actions/workflows/ci.yml)
+[![CI](https://github.com/samaboon/h3-rs-mlx/actions/workflows/ci.yml/badge.svg)](https://github.com/samaboon/h3-rs-mlx/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/samaboon/h3-rs-mlx?include_prereleases)](https://github.com/samaboon/h3-rs-mlx/releases)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
