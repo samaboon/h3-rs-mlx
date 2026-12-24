@@ -35,7 +35,7 @@ jobs:
 
   macos-mlx:
     name: aarch64-apple-darwin (MLX)
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -44,7 +44,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ci-v2-aarch64-apple-darwin-mlx
+          key: ci-v3-macos-latest-aarch64-mlx
           cache-directories: ${{ github.workspace }}/.mlx-metal
 
       - name: Ensure CMake & Metal Toolchain
